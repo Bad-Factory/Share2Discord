@@ -17,6 +17,18 @@
     "twitter.com": [
       "vxtwitter.com",
       "fxtwitter.com"
+    ],
+    "youtube.com": [
+      "koutube.com",
+      "vytube.com"
+    ],
+    "m.youtube.com": [
+      "koutube.com",
+      "vytube.com"
+    ],
+    "youtu.be": [
+      "koutube.com",
+      "vytube.com"
     ]
   }
 }
