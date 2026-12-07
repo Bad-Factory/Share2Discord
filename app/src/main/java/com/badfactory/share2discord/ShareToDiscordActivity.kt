@@ -66,34 +66,64 @@ class ShareToDiscordActivity : Activity() {
     }
 
     private fun resolveSingleUrl(rawUrl: String, config: ProxyConfig): String? {
-        val cleanInput = stripQueryAndFragment(rawUrl)
         val uri = try {
+            Uri.parse(rawUrl.trim())
+        } catch (_: Exception) {
+            return stripQueryAndFragment(rawUrl)
+        }
+
+        val host = uri.host?.lowercase() ?: return stripQueryAndFragment(rawUrl)
+        val cleanHost = host.removePrefix("www.").removePrefix("mobile.")
+        val proxyHost = findProxyHost(host, config)
+        val targetHost = proxyHost ?: if (config.fallbackToOriginal) (uri.host ?: host) else return null
+
+        // 유튜브 도메인은 무조건 https://<targetHost>/<videoId> 단축 주소 형태로 반환
+        if (cleanHost == "youtube.com" || cleanHost == "m.youtube.com" || cleanHost == "youtu.be") {
+            val videoId = extractYoutubeVideoId(cleanHost, uri)
+            if (videoId != null) {
+                return "https://$targetHost/$videoId"
+            }
+        }
+
+        val cleanInput = stripQueryAndFragment(rawUrl)
+        val cleanUri = try {
             Uri.parse(cleanInput)
         } catch (_: Exception) {
             return cleanInput
         }
+        val normalizedPath = normalizePathForHost(host, cleanUri.encodedPath ?: "")
 
-        val host = uri.host?.lowercase() ?: return cleanInput
-        val normalizedPath = normalizePathForHost(host, uri.encodedPath ?: "")
-        val proxyHost = findProxyHost(host, config)
-
-        if (proxyHost != null) {
-            return buildCleanUrl(
-                scheme = uri.scheme ?: "https",
-                host = proxyHost,
-                encodedPath = normalizedPath
-            )
-        }
-
-        return if (config.fallbackToOriginal) {
+        return if (proxyHost != null || config.fallbackToOriginal) {
             buildCleanUrl(
-                scheme = uri.scheme ?: "https",
-                host = uri.host ?: host,
+                scheme = cleanUri.scheme ?: "https",
+                host = targetHost,
                 encodedPath = normalizedPath
             )
         } else {
             null
         }
+    }
+
+    private fun extractYoutubeVideoId(cleanHost: String, uri: Uri): String? {
+        val path = uri.encodedPath ?: ""
+
+        // 1) youtu.be/<videoId>
+        if (cleanHost == "youtu.be") {
+            return path.trim('/').substringBefore('/').takeIf { it.isNotBlank() }
+        }
+
+        // 2) /watch?v=<videoId>
+        if (path == "/watch") {
+            return uri.getQueryParameter("v")?.takeIf { it.isNotBlank() }
+        }
+
+        // 3) /shorts/<videoId>, /live/<videoId>, /embed/<videoId>, /v/<videoId> 등
+        val segments = path.trim('/').split('/').filter { it.isNotBlank() }
+        if (segments.size >= 2 && segments[0] in setOf("shorts", "live", "embed", "v")) {
+            return segments[1]
+        }
+
+        return null
     }
 
     private fun findProxyHost(host: String, config: ProxyConfig): String? {
