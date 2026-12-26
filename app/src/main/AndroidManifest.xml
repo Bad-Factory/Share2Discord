@@ -14,18 +14,15 @@
         android:supportsRtl="true">
 
         <activity
-            android:name=".ShareToDiscordActivity"
-            android:exported="true"
-            android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:theme="@android:style/Theme.NoDisplay">
-
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
-            </intent-filter>
-        </activity>
+		    android:name=".ShareToDiscordActivity"
+		    android:exported="true"
+		    android:theme="@android:style/Theme.NoDisplay">
+		    <intent-filter>
+		        <action android:name="android.intent.action.SEND" />
+		        <category android:name="android.intent.category.DEFAULT" />
+		        <data android:mimeType="text/plain" />
+		    </intent-filter>
+		</activity>
 
     </application>
 </manifest>

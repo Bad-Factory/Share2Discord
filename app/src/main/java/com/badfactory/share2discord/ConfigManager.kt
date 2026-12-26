@@ -1,13 +1,30 @@
 package com.badfactory.share2discord
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+data class UrlRule(
+    val name: String,
+    val hosts: Set<String>,
+    val stripPrefixes: List<String>,
+    val aliasHosts: Map<String, String>,
+    val proxies: List<String>,
+    val pathRegex: String?,
+    val pathReplacement: String?,
+    val queryParamId: String?,
+    val pathIdPrefixes: Set<String>,
+    val shortHostAsId: Boolean,
+    val outputTemplate: String?
+)
+
 data class ProxyConfig(
     val fallbackToOriginal: Boolean,
-    val proxies: Map<String, List<String>>
+    val stripQueryAndFragment: Boolean,
+    val proxies: Map<String, List<String>>,
+    val rules: List<UrlRule>
 )
 
 class ConfigManager(context: Context) {
@@ -79,33 +96,82 @@ class ConfigManager(context: Context) {
     private fun parseJson(jsonString: String): ProxyConfig {
         val root = JSONObject(jsonString)
         val fallbackToOriginal = root.optBoolean("fallback_to_original", true)
+        val stripQueryAndFragment = root.optBoolean("strip_query_and_fragment", true)
 
         val proxyMap = mutableMapOf<String, List<String>>()
         val proxiesObj = root.optJSONObject("proxies")
         if (proxiesObj != null) {
             val keys = proxiesObj.keys()
             while (keys.hasNext()) {
-                val originalHost = keys.next()
-                val arr = proxiesObj.optJSONArray(originalHost) ?: continue
-                val list = mutableListOf<String>()
-                for (i in 0 until arr.length()) {
-                    val host = arr.optString(i)
-                    if (host.isNotEmpty()) list.add(host)
-                }
+                val key = keys.next().lowercase()
+                val list = readStringArray(proxiesObj.optJSONArray(key))
                 if (list.isNotEmpty()) {
-                    proxyMap[originalHost] = list
+                    proxyMap[key] = list
                 }
+            }
+        }
+
+        val rules = mutableListOf<UrlRule>()
+        val rulesArr = root.optJSONArray("rules")
+        if (rulesArr != null) {
+            for (i in 0 until rulesArr.length()) {
+                val obj = rulesArr.optJSONObject(i) ?: continue
+                val hosts = readStringArray(obj.optJSONArray("hosts")).map { it.lowercase() }.toSet()
+                if (hosts.isEmpty()) continue
+
+                val aliasMap = mutableMapOf<String, String>()
+                val aliasObj = obj.optJSONObject("alias_hosts")
+                if (aliasObj != null) {
+                    val aKeys = aliasObj.keys()
+                    while (aKeys.hasNext()) {
+                        val k = aKeys.next()
+                        val v = aliasObj.optString(k)
+                        if (k.isNotBlank() && v.isNotBlank()) {
+                            aliasMap[k.lowercase()] = v.lowercase()
+                        }
+                    }
+                }
+
+                rules.add(
+                    UrlRule(
+                        name = obj.optString("name", "rule_$i"),
+                        hosts = hosts,
+                        stripPrefixes = readStringArray(obj.optJSONArray("strip_prefixes")),
+                        aliasHosts = aliasMap,
+                        proxies = readStringArray(obj.optJSONArray("proxies")),
+                        pathRegex = obj.optString("path_regex").takeIf { it.isNotBlank() },
+                        pathReplacement = obj.optString("path_replacement").takeIf { it.isNotBlank() },
+                        queryParamId = obj.optString("query_param_id").takeIf { it.isNotBlank() },
+                        pathIdPrefixes = readStringArray(obj.optJSONArray("path_id_prefixes")).toSet(),
+                        shortHostAsId = obj.optBoolean("short_host_as_id", false),
+                        outputTemplate = obj.optString("output_template").takeIf { it.isNotBlank() }
+                    )
+                )
             }
         }
 
         return ProxyConfig(
             fallbackToOriginal = fallbackToOriginal,
-            proxies = proxyMap
+            stripQueryAndFragment = stripQueryAndFragment,
+            proxies = proxyMap,
+            rules = rules
         )
+    }
+
+    private fun readStringArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i)
+            if (v.isNotEmpty()) out.add(v)
+        }
+        return out
     }
 
     private fun emptyConfig() = ProxyConfig(
         fallbackToOriginal = true,
-        proxies = emptyMap()
+        stripQueryAndFragment = true,
+        proxies = emptyMap(),
+        rules = emptyList()
     )
 }

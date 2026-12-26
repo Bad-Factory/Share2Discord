@@ -27,8 +27,10 @@ class ShareToDiscordActivity : Activity() {
             sendToDiscord(targetText)
         }
 
-        // 다음 공유를 위해 백그라운드에서 config.json 갱신
-        configManager.refreshInBackground()
+        try {
+            configManager.refreshInBackground()
+        } catch (_: Throwable) {
+        }
         finish()
     }
 
@@ -37,7 +39,12 @@ class ShareToDiscordActivity : Activity() {
         val matcher = urlPattern.matcher(rawText)
 
         if (!matcher.find()) {
-            return if (config.fallbackToOriginal) stripQueryAndFragment(rawText.trim()) else null
+            val trimmed = rawText.trim()
+            return if (config.fallbackToOriginal) {
+                if (config.stripQueryAndFragment) stripQueryAndFragment(trimmed) else trimmed
+            } else {
+                null
+            }
         }
 
         matcher.reset()
@@ -51,115 +58,146 @@ class ShareToDiscordActivity : Activity() {
                 anyResolved = true
                 matcher.appendReplacement(sb, Matcher.quoteReplacement(resolvedUrl))
             } else {
-                val cleanedFallback = stripQueryAndFragment(matchedUrl)
-                matcher.appendReplacement(sb, Matcher.quoteReplacement(cleanedFallback))
+                val fallback = if (config.stripQueryAndFragment) stripQueryAndFragment(matchedUrl) else matchedUrl
+                matcher.appendReplacement(sb, Matcher.quoteReplacement(fallback))
             }
         }
         matcher.appendTail(sb)
 
         val result = sb.toString()
-        return if (anyResolved || config.fallbackToOriginal) {
-            result
-        } else {
-            null
-        }
+        return if (anyResolved || config.fallbackToOriginal) result else null
     }
 
     private fun resolveSingleUrl(rawUrl: String, config: ProxyConfig): String? {
-        val uri = try {
-            Uri.parse(rawUrl.trim())
-        } catch (_: Exception) {
-            return stripQueryAndFragment(rawUrl)
+        val trimmed = rawUrl.trim()
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
+            ?: return if (config.stripQueryAndFragment) stripQueryAndFragment(trimmed) else trimmed
+
+        val host = uri.host?.lowercase()
+            ?: return if (config.stripQueryAndFragment) stripQueryAndFragment(trimmed) else trimmed
+
+        val matchedRule = findMatchingRule(host, config.rules)
+        val targetHost = resolveTargetHost(host, matchedRule, config)
+            ?: if (config.fallbackToOriginal) (uri.host ?: host) else return null
+
+        val cleanInput = if (config.stripQueryAndFragment) stripQueryAndFragment(trimmed) else trimmed
+        val cleanUri = runCatching { Uri.parse(cleanInput) }.getOrNull() ?: return cleanInput
+
+        val scheme = cleanUri.scheme ?: "https"
+        val normalizedPath = normalizePath(cleanUri.encodedPath ?: "", matchedRule)
+        val extractedId = matchedRule?.let { extractIdByRule(host, uri, it) }
+
+        return formatUrl(
+            scheme = scheme,
+            targetHost = targetHost,
+            encodedPath = normalizedPath,
+            extractedId = extractedId,
+            template = matchedRule?.outputTemplate
+        )
+    }
+
+    private fun findMatchingRule(host: String, rules: List<UrlRule>): UrlRule? {
+        for (rule in rules) {
+            if (host in rule.hosts) return rule
+            val stripped = stripPrefixes(host, rule.stripPrefixes)
+            if (stripped in rule.hosts) return rule
+        }
+        return null
+    }
+
+    private fun resolveTargetHost(host: String, rule: UrlRule?, config: ProxyConfig): String? {
+        rule?.proxies?.firstOrNull { it.isNotBlank() }?.let { return it }
+        config.proxies[host]?.firstOrNull { it.isNotBlank() }?.let { return it }
+
+        rule?.aliasHosts?.get(host)?.let { alias ->
+            config.proxies[alias]?.firstOrNull { it.isNotBlank() }?.let { return it }
         }
 
-        val host = uri.host?.lowercase() ?: return stripQueryAndFragment(rawUrl)
-        val cleanHost = host.removePrefix("www.").removePrefix("mobile.")
-        val proxyHost = findProxyHost(host, config)
-        val targetHost = proxyHost ?: if (config.fallbackToOriginal) (uri.host ?: host) else return null
+        val prefixes = rule?.stripPrefixes ?: listOf("www.", "mobile.")
+        val stripped = stripPrefixes(host, prefixes)
+        config.proxies[stripped]?.firstOrNull { it.isNotBlank() }?.let { return it }
 
-        // 유튜브 도메인은 무조건 https://<targetHost>/<videoId> 단축 주소 형태로 반환
-        if (cleanHost == "youtube.com" || cleanHost == "m.youtube.com" || cleanHost == "youtu.be") {
-            val videoId = extractYoutubeVideoId(cleanHost, uri)
-            if (videoId != null) {
-                return "https://$targetHost/$videoId"
+        return null
+    }
+
+    private fun formatUrl(
+        scheme: String,
+        targetHost: String,
+        encodedPath: String,
+        extractedId: String?,
+        template: String?
+    ): String {
+        val safePath = ensureLeadingSlash(encodedPath)
+        if (template != null) {
+            if (template.contains("{id}") && extractedId != null) {
+                return template
+                    .replace("{scheme}", scheme)
+                    .replace("{target_host}", targetHost)
+                    .replace("{path}", safePath)
+                    .replace("{id}", extractedId)
+            }
+            if (!template.contains("{id}")) {
+                return template
+                    .replace("{scheme}", scheme)
+                    .replace("{target_host}", targetHost)
+                    .replace("{path}", safePath)
+            }
+        }
+        return "$scheme://$targetHost$safePath"
+    }
+
+    private fun stripPrefixes(host: String, prefixes: List<String>): String {
+        var current = host
+        for (prefix in prefixes) {
+            if (current.startsWith(prefix)) {
+                current = current.removePrefix(prefix)
+            }
+        }
+        return current
+    }
+
+    private fun normalizePath(encodedPath: String, rule: UrlRule?): String {
+        val pattern = rule?.pathRegex
+        val replacement = rule?.pathReplacement
+        if (pattern != null && replacement != null) {
+            val regex = Regex(pattern)
+            if (regex.containsMatchIn(encodedPath)) {
+                return regex.replace(encodedPath, replacement)
+            }
+        }
+        return encodedPath
+    }
+
+    private fun extractIdByRule(host: String, uri: Uri, rule: UrlRule): String? {
+        val path = uri.encodedPath ?: ""
+        val segments = path.trim('/').split('/').filter { it.isNotBlank() }
+
+        if (rule.shortHostAsId && segments.isNotEmpty() && !path.startsWith("/watch")) {
+            val strippedHost = stripPrefixes(host, rule.stripPrefixes)
+            if (strippedHost !in setOf("youtube.com", "m.youtube.com") && host !in rule.aliasHosts) {
+                return segments.first()
             }
         }
 
-        val cleanInput = stripQueryAndFragment(rawUrl)
-        val cleanUri = try {
-            Uri.parse(cleanInput)
-        } catch (_: Exception) {
-            return cleanInput
-        }
-        val normalizedPath = normalizePathForHost(host, cleanUri.encodedPath ?: "")
-
-        return if (proxyHost != null || config.fallbackToOriginal) {
-            buildCleanUrl(
-                scheme = cleanUri.scheme ?: "https",
-                host = targetHost,
-                encodedPath = normalizedPath
-            )
-        } else {
-            null
-        }
-    }
-
-    private fun extractYoutubeVideoId(cleanHost: String, uri: Uri): String? {
-        val path = uri.encodedPath ?: ""
-
-        // 1) youtu.be/<videoId>
-        if (cleanHost == "youtu.be") {
-            return path.trim('/').substringBefore('/').takeIf { it.isNotBlank() }
+        rule.queryParamId?.let { param ->
+            if (path == "/watch") {
+                uri.getQueryParameter(param)?.takeIf { it.isNotBlank() }?.let { return it }
+            }
         }
 
-        // 2) /watch?v=<videoId>
-        if (path == "/watch") {
-            return uri.getQueryParameter("v")?.takeIf { it.isNotBlank() }
-        }
-
-        // 3) /shorts/<videoId>, /live/<videoId>, /embed/<videoId>, /v/<videoId> 등
-        val segments = path.trim('/').split('/').filter { it.isNotBlank() }
-        if (segments.size >= 2 && segments[0] in setOf("shorts", "live", "embed", "v")) {
+        if (segments.size >= 2 && segments[0] in rule.pathIdPrefixes) {
             return segments[1]
         }
 
         return null
     }
 
-    private fun findProxyHost(host: String, config: ProxyConfig): String? {
-        config.proxies[host]?.firstOrNull()?.let { return it }
-
-        val withoutWww = host.removePrefix("www.")
-        config.proxies[withoutWww]?.firstOrNull()?.let { return it }
-
-        if (host == "mobile.x.com") {
-            config.proxies["x.com"]?.firstOrNull()?.let { return it }
-        }
-        if (host == "mobile.twitter.com") {
-            config.proxies["twitter.com"]?.firstOrNull()?.let { return it }
-        }
-
-        return null
-    }
-
-    private fun normalizePathForHost(host: String, encodedPath: String): String {
-        val cleanHost = host.removePrefix("www.").removePrefix("mobile.")
-        if (cleanHost == "x.com" || cleanHost == "twitter.com") {
-            val statusMatch = Regex("^(/[^/]+/status/\\d+)(?:/.*)?$").find(encodedPath)
-            if (statusMatch != null) {
-                return statusMatch.groupValues[1]
-            }
-        }
-        return encodedPath
-    }
-
-    private fun buildCleanUrl(scheme: String, host: String, encodedPath: String): String {
-        val safePath = if (encodedPath.isEmpty() || encodedPath.startsWith("/")) {
+    private fun ensureLeadingSlash(encodedPath: String): String {
+        return if (encodedPath.isEmpty() || encodedPath.startsWith("/")) {
             encodedPath
         } else {
             "/$encodedPath"
         }
-        return "$scheme://$host$safePath"
     }
 
     private fun stripQueryAndFragment(value: String): String {
